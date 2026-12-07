@@ -526,6 +526,7 @@ enum Renderer {
         c.fill(G.body)
         drawEyes(c, p)
         bodyProp?(c)
+        overlay?(c)
         if let prop {
             c.saveGState(); applyArm(c, p.rArm, pivot: G.rPivot); prop(c); c.restoreGState()
         }
@@ -1033,7 +1034,7 @@ extension Renderer {
             var p = searchPose(t); tiredEyes(&p)
             drawMascot(c, p, prop: drawMagnifier, bodyProp: sweat)
         case .agent:
-            if !compact { busyHelpers ? drawBusyMinis(c, t) : drawMinis(c, t) }
+            if !compact && !hideMinis { busyHelpers ? drawBusyMinis(c, t) : drawMinis(c, t) }
             var p = directPose(t); tiredEyes(&p)
             drawMascot(c, p, bodyProp: sweat)
         case .think:
@@ -1545,4 +1546,192 @@ extension Renderer {
             })
         }
     }
+}
+
+// MARK: - Duo: a smaller helper for the second session, and moods (ClaudePet addition)
+
+enum PetMood { case none, angry, happy, tired, proud }
+
+private func runPose(_ t: Double, _ dir: CGFloat) -> Pose {
+    var p = Pose()
+    p.legHipPivot = true
+    let phase = t / 0.2 * 2 * .pi
+    p.bodyDY = 2 * CGFloat(abs(sin(phase)))
+    for i in 0..<4 { p.legLift[i] = sin(phase + (i % 2 == 0 ? 0 : .pi)) > 0.15 ? 8 : 0 }
+    p.eyeDX = 4 * dir
+    p.lArm.dy = -3; p.rArm.dy = -3
+    return p
+}
+
+extension Renderer {
+    /// Drawn on the body of the next mascot (mood marks: brows, steam, blush, shades).
+    static var overlay: ((CGContext) -> Void)?
+    /// The duo is on stage: no little busy minis around the big one.
+    static var hideMinis = false
+
+    /// Stage units -> view points, the same framing draw() uses for idle and work.
+    static func stageScale(_ b: CGRect) -> CGFloat { b.height / (G.ground + 3 - G.viewTop) }
+    static func stageOrigin(_ b: CGRect) -> CGPoint {
+        let s0 = b.height / G.viewUnits, s = stageScale(b)
+        return CGPoint(x: b.minX + 8 + 22 * s0 + G.body.midX * (s0 - s), y: b.minY - G.viewTop * s)
+    }
+    /// Top middle of the head of a mascot standing at stage x, scaled by k, in view points.
+    static func headPoint(_ b: CGRect, x: CGFloat, k: CGFloat) -> CGPoint {
+        let o = stageOrigin(b), s = stageScale(b)
+        return CGPoint(x: o.x + (x + G.body.midX * k) * s, y: o.y + G.ground * (1 - k) * s)
+    }
+
+    /// The helper: a smaller mascot at stage x, running (run = time running) or working like the big one.
+    static func drawHelper(_ c: CGContext, bounds b: CGRect, x: CGFloat, k: CGFloat, run: Double?, dir: CGFloat,
+                           activity: Activity, t: Double, mood: PetMood) {
+        c.saveGState()
+        c.clip(to: b)
+        let o = stageOrigin(b), s = stageScale(b)
+        c.translateBy(x: o.x, y: o.y); c.scaleBy(x: s, y: s)
+        c.translateBy(x: x, y: G.ground * (1 - k)); c.scaleBy(x: k, y: k)
+        overlay = moodOverlay(mood, t)
+        if let r = run {
+            drawMascot(c, runPose(r, dir))
+        } else {
+            var sc = Scene(mood: .working, t: t, title: "", subtitle: "")
+            sc.activity = activity == .agent ? .command : activity
+            sc.workSecs = t
+            drawWork(c, sc, compact: false)
+        }
+        overlay = nil
+        c.restoreGState()
+    }
+
+    private static func brows(_ c: CGContext, inner: CGFloat, outer: CGFloat) {
+        c.setStrokeColor(C.eye); c.setLineWidth(4); c.setLineCap(.square)
+        c.move(to: CGPoint(x: 17, y: outer)); c.addLine(to: CGPoint(x: 33, y: inner))
+        c.move(to: CGPoint(x: 90, y: outer)); c.addLine(to: CGPoint(x: 74, y: inner))
+        c.strokePath()
+    }
+
+    private static func sparkle(_ c: CGContext, _ x: CGFloat, _ y: CGFloat, _ r: CGFloat) {
+        c.setFillColor(rgb(0xFFD54A))
+        c.fill(CGRect(x: x - 1.5, y: y - r, width: 3, height: 2 * r))
+        c.fill(CGRect(x: x - r, y: y - 1.5, width: 2 * r, height: 3))
+    }
+
+    static func moodOverlay(_ m: PetMood, _ t: Double) -> ((CGContext) -> Void)? {
+        switch m {
+        case .none: return nil
+        case .angry: return { c in
+            c.setFillColor(CGColor(srgbRed: 0.85, green: 0.08, blue: 0.05, alpha: 0.3)); c.fill(G.body)
+            brows(c, inner: 9, outer: 2)
+            for (i, x) in [CGFloat(6), 101].enumerated() {                      // steam from both sides of the head
+                for j in 0..<2 {
+                    let u = fmod(t * 1.4 + Double(i) * 0.35 + Double(j) * 0.5, 1)
+                    let r = CGFloat(3 + u * 6), y = CGFloat(-2 - u * 17)
+                    let dx = (x < 50 ? -1 : 1) * CGFloat(u) * 9
+                    c.setFillColor(CGColor(gray: 1, alpha: CGFloat(0.95 * (1 - u * u))))
+                    c.fillEllipse(in: CGRect(x: x + dx - r, y: y - r, width: 2 * r, height: 2 * r))
+                }
+            }
+            if fmod(t, 0.8) < 0.55 {                                           // throbbing anger mark
+                c.setFillColor(rgb(0xE0303A))
+                for r in [CGRect(x: 76, y: -12, width: 7, height: 3), CGRect(x: 87, y: -12, width: 7, height: 3),
+                          CGRect(x: 83.5, y: -19, width: 3, height: 7), CGRect(x: 83.5, y: -8, width: 3, height: 7)] { c.fill(r) }
+            }
+        }
+        case .happy: return { c in
+            c.setFillColor(CGColor(srgbRed: 1, green: 0.55, blue: 0.62, alpha: 0.8))
+            c.fill(CGRect(x: 14, y: 26, width: 10, height: 5)); c.fill(CGRect(x: 83, y: 26, width: 10, height: 5))
+            for (i, (x, y)) in [(CGFloat(-10), CGFloat(-6)), (112, -2), (54, -16)].enumerated() {
+                let u = fmod(t * 1.5 + Double(i) * 0.33, 1)
+                sparkle(c, x, y, 2 + 5 * CGFloat(sin(u * .pi)))
+            }
+        }
+        case .tired: return { c in
+            brows(c, inner: 2, outer: 8)
+            drawSweat(c, t)
+        }
+        case .proud: return { c in
+            c.setFillColor(CGColor(gray: 0.06, alpha: 1))
+            c.fill(CGRect(x: 15, y: 9, width: 21, height: 15)); c.fill(CGRect(x: 71, y: 9, width: 21, height: 15))
+            c.fill(CGRect(x: 36, y: 12, width: 35, height: 3))
+            c.setFillColor(CGColor(gray: 1, alpha: 0.85))
+            c.fill(CGRect(x: 18, y: 11, width: 5, height: 3)); c.fill(CGRect(x: 74, y: 11, width: 5, height: 3))
+        }
+        }
+    }
+}
+
+// MARK: - Idle scenes: poses for the little figures (ClaudePet addition)
+
+enum FigPose { case stand, run, swing, hop, sit, cheer, sway, think, strum, sip, stretch, throwArm, look, shake, pumpFist }
+
+extension Renderer {
+    static func figPose(_ f: FigPose, _ t: Double) -> Pose {
+        var p = Pose()
+        func sitDown() { p.legHipPivot = true; p.bodyDY = 12; for i in 0..<4 { p.legLift[i] = 12 } }
+        switch f {
+        case .stand, .look:
+            breathe(&p, t); blink(&p, t)
+            if f == .look { p.eyeDX = 4 }
+        case .run:
+            return runPose(t, 1)
+        case .swing:
+            breathe(&p, t); blink(&p, t)
+            p.rArm.rot = CGFloat(-55 * sin(t * 2 * .pi / 1.6))
+            p.eyeDX = 3
+        case .hop:
+            p.gy = -CGFloat(abs(sin(t * .pi / 0.55))) * 10
+            blink(&p, t); p.eyeDY = -2
+        case .sit:
+            sitDown(); breathe(&p, t); blink(&p, t)
+        case .cheer:
+            p.lArm.dy = -16 + CGFloat(3 * sin(t * 12)); p.rArm.dy = -16 + CGFloat(3 * sin(t * 12 + 1))
+            p.gy = -CGFloat(abs(sin(t * .pi / 0.4))) * 5
+            p.eyes = .happy
+        case .sway:
+            lean(&p, 0.8 * sin(t * 2 * .pi / 2.4)); blink(&p, t)
+        case .think:
+            breathe(&p, t); blink(&p, t)
+            p.eyeDY = -3; p.eyeDX = CGFloat(3 * sin(t * 0.8))
+            if fmod(t, 6) > 4 { p.eyes = .focused }
+        case .strum:
+            sitDown(); blink(&p, t)
+            p.rArm.dy = CGFloat(4 * sin(t * 2 * .pi * 2.5))
+            lean(&p, 0.3 * sin(t * 2 * .pi / 1.6))
+        case .sip:
+            sitDown(); breathe(&p, t); blink(&p, t)
+            let u = fmod(t, 5)
+            if u > 3.4 && u < 4.6 { p.rArm.dy = -12; p.rArm.dx = -8; p.blink = 0.2 }
+        case .stretch:
+            p.lArm.dy = -18; p.rArm.dy = -18; p.bodySY = 1.04
+            lean(&p, 0.9 * sin(t * 2 * .pi / 4)); blink(&p, t)
+        case .throwArm:
+            breathe(&p, t); blink(&p, t)
+            let u = fmod(t, 2.4)
+            p.rArm.rot = CGFloat(u < 0.5 ? -60 * u / 0.5 : u < 0.7 ? -60 + 120 * (u - 0.5) / 0.2 : 60 * (1 - (u - 0.7) / 1.7))
+            p.eyeDX = 4
+        case .shake:
+            blink(&p, t)
+            let u = fmod(t, 3)
+            p.rArm.dy = u < 1.5 ? CGFloat(-8 * abs(sin(u * .pi * 2))) : 0
+            p.eyeDX = 3
+        case .pumpFist:
+            p.eyes = .happy
+            p.rArm.dy = -14 + CGFloat(6 * abs(sin(t * 8)))
+        }
+        return p
+    }
+
+    /// One figure at stage x, scale k; flip = facing left (mirrored). `prop` sits in its right hand.
+    static func drawFig(_ c: CGContext, x: CGFloat, k: CGFloat, flip: Bool, pose: FigPose, t: Double,
+                        mood: PetMood, prop: ((CGContext) -> Void)? = nil, back: ((CGContext) -> Void)? = nil) {
+        c.saveGState()
+        c.translateBy(x: x, y: G.ground * (1 - k)); c.scaleBy(x: k, y: k)
+        if flip { c.translateBy(x: G.body.midX * 2, y: 0); c.scaleBy(x: -1, y: 1) }
+        back?(c)
+        overlay = moodOverlay(mood, t)
+        drawMascot(c, figPose(pose, t), prop: prop)
+        overlay = nil
+        c.restoreGState()
+    }
+    static var groundY: CGFloat { G.ground }
+    static var bodyMid: CGFloat { G.body.midX }
 }

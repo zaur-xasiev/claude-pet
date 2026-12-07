@@ -11,6 +11,16 @@ enum ClaudeData {
     private static var transcripts: [String: URL] = [:]
     private static var lastStatus: [String: String] = [:]
     private static var finishedAt: [String: Int] = [:]
+    private static var factsCache: [String: (Date, Facts)] = [:]
+
+    /// Facts of a transcript, re-read only when the file changed.
+    static func facts(_ url: URL) -> Facts {
+        let m = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
+        if let c = factsCache[url.path], c.0 == m { return c.1 }
+        let f = Facts.read(url)
+        factsCache[url.path] = (m, f)
+        return f
+    }
 
     static func load() -> Status {
         let fm = FileManager.default
@@ -24,7 +34,9 @@ enum ClaudeData {
             if let pid = (j["pid"] as? NSNumber)?.int32Value, kill(pid, 0) != 0 { continue }   // not running any more
             var status = j["status"] as? String ?? "idle"
             var tool: String?
+            var facts: Facts?
             if let t = transcript(sid) {
+                facts = Self.facts(t)
                 if status == "busy" { tool = currentTool(t) }
                 if helpersWorking(t) { status = "busy"; tool = "Agent" }
             }
@@ -41,7 +53,7 @@ enum ClaudeData {
             let bridge = j["bridgeSessionId"] as? String
             out.append(Session(id: sid, title: j["name"] as? String ?? "Claude", state: state, tool: tool,
                                workStart: ms > 0 ? ms / 1000 : nil, edge: finishedAt[sid],
-                               url: bridge.map { "https://claude.ai/code/\($0)" }))
+                               url: bridge.map { "https://claude.ai/code/\($0)" }, facts: facts))
         }
         return Status(sessions: out, localOpen: !out.isEmpty)
     }

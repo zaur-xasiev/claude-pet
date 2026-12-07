@@ -8,6 +8,9 @@ final class PetView: NSView {
     var onDrag: ((NSPoint) -> Void)?
     var onDrop: (() -> Void)?
     var onDoubleClick: (() -> Void)?
+    var duo: Duo?
+    var idle: Idle?
+    var idleOn = false                                     // an idle scene (games, tea…) replaces the usual picture
     private var grab = NSPoint.zero
 
     override var isFlipped: Bool { true }
@@ -15,7 +18,19 @@ final class PetView: NSView {
 
     override func draw(_ r: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
-        Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: bounds.width + 400, height: bounds.height), scene: scene, compact: false)
+        let now = CACurrentMediaTime()
+        duo?.heads = [:]
+        // Room above the mascot for speech bubbles.
+        if idleOn, let idle, let d = duo {
+            idle.draw(c, NSRect(x: 0, y: Pet.talkRoom, width: bounds.width, height: Pet.height), view: bounds, now: now, duo: d)
+        } else {
+            if let d = duo, scene.pet == .none { Renderer.overlay = Renderer.moodOverlay(d.mood("", now), scene.t) }
+            Renderer.draw(c, bounds: NSRect(x: 0, y: Pet.talkRoom, width: bounds.width + 400, height: Pet.height), scene: scene, compact: false)
+            Renderer.overlay = nil
+        }
+        if let d = duo, d.active || d.current != nil {
+            d.draw(c, NSRect(x: 0, y: Pet.talkRoom, width: bounds.width, height: Pet.height), view: bounds, now: now)
+        }
     }
 
     override func mouseDown(with e: NSEvent) {
@@ -36,10 +51,13 @@ final class Pet: NSObject, NSApplicationDelegate {
     static var helpersRoom: CGFloat { ceil(370 * scale) }          // room on the right for busy helpers
     static let standFor = 120.0                              // idle: stands and waits this long, then walks about
     static let sleepAfter = 300.0                            // idle this long: cap on, sleeps
+    static let talkRoom: CGFloat = 34                      // above the mascot: speech bubbles
     static let roam: CGFloat = 260                         // how far it wanders from where it was put
 
     var window: NSWindow!
     let view = PetView()
+    let duo = Duo()
+    let idle = Idle()
     var home = NSPoint(x: 200, y: 200)                     // where it was dropped (window origin)
     var offset: CGFloat = 0
     var dir: CGFloat = 1
@@ -70,7 +88,7 @@ final class Pet: NSObject, NSApplicationDelegate {
             if onFloor { home.y = floorY(at: home) }
         } else if let f = NSScreen.main?.visibleFrame { home = NSPoint(x: f.midX - Pet.width / 2, y: floorY(at: f.origin)) }
 
-        window = NSWindow(contentRect: NSRect(origin: home, size: NSSize(width: Pet.width + Pet.helpersRoom, height: Pet.height)),
+        window = NSWindow(contentRect: NSRect(origin: home, size: NSSize(width: Pet.width + Pet.helpersRoom, height: Pet.height + Pet.talkRoom)),
                           styleMask: .borderless, backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -79,6 +97,8 @@ final class Pet: NSObject, NSApplicationDelegate {
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         window.contentView = view
         Renderer.busyHelpers = true
+        view.duo = duo
+        view.idle = idle
         view.menu = makeMenu()
         view.onDrag = { [weak self] p in
             guard let self else { return }
@@ -320,11 +340,30 @@ final class Pet: NSObject, NSApplicationDelegate {
         return (-h.rel, max(-h.rel, h.frame.width - h.rel - Pet.width))
     }
 
+    /// Wide enough for every helper on stage (but not past the edge of the screen).
+    func fitWidth() {
+        let s = Pet.scale
+        var w = Pet.width + Pet.helpersRoom
+        if duo.active || idle.showing {
+            let need = ceil(8 + 22 * s + max(duo.active ? duo.neededUnits() : 0, idle.showing ? Idle.neededUnits : 0) * s + 10)
+            let room = (NSScreen.screens.first { $0.frame.contains(NSPoint(x: window.frame.minX + 20, y: window.frame.minY + 20)) } ?? NSScreen.main)
+                .map { $0.frame.maxX - window.frame.minX } ?? need
+            w = max(w, min(need, room))
+        }
+        if abs(window.frame.width - w) > 0.5 {
+            window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: w, height: Pet.height + Pet.talkRoom)), display: false)
+        }
+    }
+
     func tick() {
         var sc = SceneModel.scene(Shared.status, error: Shared.error)
         sc.title = ""; sc.subtitle = ""
         let now = CACurrentMediaTime()
+        duo.update(Shared.status, now: now, enabled: life == .awake && !asleep)
+        Renderer.hideMinis = duo.active
+        fitWidth()
         if let s = lifeScene(now, sc) {
+            idle.stop(duo); view.idleOn = false
             view.scene = s; view.needsDisplay = true
             return
         }
@@ -338,31 +377,26 @@ final class Pet: NSObject, NSApplicationDelegate {
             view.scene = c; view.needsDisplay = true
             return
         }
-        if sc.mood == .idle && !sc.night && !dragging && wasIdle && idleFor < Pet.standFor {
-            // Just finished: stands and waits for the next task.
-            sc.pet = .stand; sc.t = idleFor
-        } else if sc.mood == .idle && !sc.night && !dragging && wasIdle && idleFor >= Pet.sleepAfter {
-            // Nothing to do for a long time: cap on, lies down and sleeps right there.
-            asleep = true
-            let k = idleFor - Pet.sleepAfter
-            if k < Renderer.capOnDuration { sc.pet = .capOn; sc.t = k } else { sc.night = true; sc.t = k }
-        } else if sc.mood == .idle && !sc.night && !dragging {
-            // Each idle half walks one step; it turns around at the ends of its patch.
-            if !wasIdle { idleStart = now; lastHalf = 0 }
-            let half = Renderer.idleHalfDuration
-            let u = max(0, now - idleStart - (wasIdle ? Pet.standFor : 0))
-            let n = Int(u / half)
-            while lastHalf < n {
-                lastHalf += 1
-                let (lo, hi) = roamRange
-                if dir > 0 { if offset + step <= hi { offset += step } else { dir = -1 } }
-                else { if offset - step >= lo { offset -= step } else { dir = 1 } }
+        var scene = false
+        if sc.mood == .idle && !sc.night && !dragging {
+            if !wasIdle { idleStart = now; wasIdle = true }
+            let f = now - idleStart
+            if f >= Pet.sleepAfter {
+                // Nothing to do for a long time: cap on, lies down and sleeps right there.
+                idle.stop(duo)
+                asleep = true
+                let k = f - Pet.sleepAfter
+                if k < Renderer.capOnDuration { sc.pet = .capOn; sc.t = k } else { sc.night = true; sc.t = k }
+            } else if idle.run(idleFor: f, now: now, duo: duo) {
+                scene = true                                     // after a minute: games, then a break with the team
+            } else {
+                sc.pet = .stand; sc.t = f                        // waits for the next task
             }
-            sc.t = (dir > 0 ? 0 : half) + (u - Double(n) * half)
-            wasIdle = true
         } else {
-            wasIdle = false
+            if !(sc.mood == .idle && dragging) { wasIdle = false }
+            idle.stop(duo)
         }
+        view.idleOn = scene
         view.scene = sc
         view.needsDisplay = true
         if !dragging {

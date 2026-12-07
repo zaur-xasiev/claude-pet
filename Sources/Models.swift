@@ -9,6 +9,8 @@ struct Session {
     let workStart: Int?
     let edge: Int?
     let url: String?
+    /// What it is actually doing (command, file, plan step, errors…), for the pet's lines.
+    var facts: Facts? = nil
 }
 
 struct Status {
