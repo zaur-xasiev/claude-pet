@@ -245,8 +245,8 @@ final class Pet: NSObject, NSApplicationDelegate {
 
     /// Runs the comings and goings; returns the scene to show instead of the usual one, if any.
     func lifeScene(_ now: Double, _ sc: Scene) -> Scene? {
-        let busy = (Shared.status?.sessions ?? []).contains { $0.state == "working" }
-        let open = appOpen || busy
+        // Claude open on this Mac (the app, or a session running here). Work on another Mac doesn't keep it here.
+        let open = appOpen
         let t = now - lifeSince
         func go(_ l: Life) { life = l; lifeSince = now }
         func scene(_ a: PetAct, _ dir: CGFloat = 1, _ t: Double) -> Scene {
