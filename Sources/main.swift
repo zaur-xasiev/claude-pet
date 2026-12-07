@@ -1,0 +1,233 @@
+// ClaudePet: the Claude mascot as a desktop pet.
+// Drag it anywhere; it walks back and forth there while Claude is idle and works
+// (laptop, easel, wall, globe...) while a session works. Three times the Touch Bar size.
+import AppKit
+
+final class PetView: NSView {
+    var scene = Scene(mood: .idle, t: 0, title: "", subtitle: "")
+    var onDrag: ((NSPoint) -> Void)?
+    var onDrop: (() -> Void)?
+    var onDoubleClick: (() -> Void)?
+    private var grab = NSPoint.zero
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+
+    override func draw(_ r: NSRect) {
+        guard let c = NSGraphicsContext.current?.cgContext else { return }
+        Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: bounds.width + 400, height: bounds.height), scene: scene, compact: false)
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        if e.clickCount == 2 { onDoubleClick?(); return }
+        grab = e.locationInWindow
+    }
+    override func mouseDragged(with e: NSEvent) {
+        let p = NSEvent.mouseLocation
+        onDrag?(NSPoint(x: p.x - grab.x, y: p.y - grab.y))
+    }
+    override func mouseUp(with e: NSEvent) { onDrop?() }
+}
+
+final class Pet: NSObject, NSApplicationDelegate {
+    static let height: CGFloat = 90                        // the Touch Bar picture is 30 high
+    static var scale: CGFloat { height / 110 }             // view units -> points
+    static var width: CGFloat { ceil(8 + 228 * scale) + 8 }        // the stage it walks
+    static var helpersRoom: CGFloat { ceil(370 * scale) }          // room on the right for busy helpers
+    static let roam: CGFloat = 260                         // how far it wanders from where it was put
+
+    var window: NSWindow!
+    let view = PetView()
+    var home = NSPoint(x: 200, y: 200)                     // where it was dropped (window origin)
+    var offset: CGFloat = 0
+    var dir: CGFloat = 1
+    var idleStart = CACurrentMediaTime()
+    var lastHalf = 0
+    var wasIdle = false
+    var dragging = false
+    /// The window it was put on: it rides on that window's top edge and walks its whole width.
+    var host: (id: Int, frame: CGRect, rel: CGFloat)?
+    var hostVisible = true
+    var mainH: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        if let s = UserDefaults.standard.string(forKey: "home") { home = NSPointFromString(s) }
+        else if let f = NSScreen.main?.visibleFrame { home = NSPoint(x: f.midX - Pet.width / 2, y: f.minY + 4) }
+
+        window = NSWindow(contentRect: NSRect(origin: home, size: NSSize(width: Pet.width + Pet.helpersRoom, height: Pet.height)),
+                          styleMask: .borderless, backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        window.contentView = view
+        Renderer.busyHelpers = true
+        view.menu = makeMenu()
+        view.onDrag = { [weak self] p in
+            guard let self else { return }
+            self.dragging = true
+            self.window.setFrameOrigin(p)
+        }
+        view.onDrop = { [weak self] in
+            guard let self, self.dragging else { return }
+            self.dragging = false
+            self.home = self.window.frame.origin
+            self.offset = 0
+            UserDefaults.standard.set(NSStringFromPoint(self.home), forKey: "home")
+            self.attach()
+        }
+        view.onDoubleClick = { [weak self] in self?.openClaude() }
+        window.orderFrontRegardless()
+        attach()
+        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.followHost() }
+        // Riding a window that is being dragged: read just that window's position every screen frame.
+        let fast = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.trackHost() }
+        RunLoop.main.add(fast, forMode: .common)
+
+        refresh()
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
+        Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    func makeMenu() -> NSMenu {
+        let m = NSMenu()
+        m.addItem(withTitle: "Открыть Claude", action: #selector(openClaude), keyEquivalent: "").target = self
+        m.addItem(withTitle: "Вернуть в центр", action: #selector(recenter), keyEquivalent: "").target = self
+        m.addItem(.separator())
+        m.addItem(withTitle: "Убрать человечка", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        return m
+    }
+
+    @objc func openClaude() {
+        let s = Shared.status?.sessions
+        let pick = s?.first { $0.state == "working" } ?? s?.first { $0.state != "idle" } ?? s?.first
+        if let u = pick?.url, let url = URL(string: u.replacingOccurrences(of: "https://", with: "claude://")) {
+            NSWorkspace.shared.open(url)
+        } else if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop") {
+            NSWorkspace.shared.openApplication(at: app, configuration: .init())
+        }
+    }
+
+    @objc func recenter() {
+        guard let f = NSScreen.main?.visibleFrame else { return }
+        home = NSPoint(x: f.midX - Pet.width / 2, y: f.minY + 4); offset = 0
+        UserDefaults.standard.set(NSStringFromPoint(home), forKey: "home")
+    }
+
+    /// Normal windows of other apps, front to back, in top-left (CG) coordinates.
+    func windows() -> [(id: Int, frame: CGRect)] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  (w[kCGWindowOwnerPID as String] as? Int32) != ProcessInfo.processInfo.processIdentifier,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat], let id = w[kCGWindowNumber as String] as? Int else { return nil }
+            let f = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            return f.width > 200 && f.height > 100 ? (id, f) : nil
+        }
+    }
+
+    /// Dropped with its feet near a window's top edge: sit on that window. Otherwise stay free.
+    func attach() {
+        let f = window.frame
+        let feet = mainH - (f.minY + 3 * Pet.scale)            // CG y of the feet
+        let mid = f.minX + Pet.width / 2
+        host = nil
+        for w in windows() where abs(feet - w.frame.minY) < 30 && mid > w.frame.minX && mid < w.frame.maxX {
+            host = (w.id, w.frame, f.minX - w.frame.minX)
+            break
+        }
+        window.level = host == nil ? .floating : .normal
+        followHost()
+    }
+
+    /// Keeps up with the host window: moves with it, hides while it is minimised or closed.
+    func followHost() {
+        guard let h = host, !dragging else { return }
+        if let w = windows().first(where: { $0.id == h.id }) {
+            host?.frame = w.frame
+            if !hostVisible { hostVisible = true; window.orderFront(nil) }
+            window.order(.above, relativeTo: h.id)
+        } else {
+            let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+            if !all.contains(where: { ($0[kCGWindowNumber as String] as? Int) == h.id }) {
+                // The window was closed: get off it and stay free where it was.
+                host = nil; hostVisible = true
+                home = window.frame.origin; offset = 0
+                window.level = .floating
+                window.orderFrontRegardless()
+            } else if hostVisible {
+                hostVisible = false                              // minimised or on another desktop
+                window.orderOut(nil)
+            }
+        }
+    }
+
+    /// Fast path: position of the host window only (cheap), then move along with it in the same frame.
+    func trackHost() {
+        guard let h = host, hostVisible, !dragging,
+              let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(h.id)) as? [[String: Any]])?.first,
+              let b = info[kCGWindowBounds as String] as? [String: CGFloat] else { return }
+        let f = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+        guard f != h.frame else { return }
+        host?.frame = f
+        place()
+    }
+
+    func place() {
+        var o = NSPoint(x: home.x + offset, y: home.y)
+        if let h = host {
+            let (lo, hi) = roamRange
+            offset = min(max(offset, lo), hi)
+            o = NSPoint(x: h.frame.minX + h.rel + offset, y: mainH - h.frame.minY - 3 * Pet.scale)
+        }
+        if abs(window.frame.minX - o.x) > 0.5 || abs(window.frame.minY - o.y) > 0.5 { window.setFrameOrigin(o) }
+    }
+
+    func refresh() {
+        DispatchQueue.global(qos: .utility).async {
+            let st = ClaudeData.load()
+            DispatchQueue.main.async { Shared.status = st; Shared.error = nil }
+        }
+    }
+
+    /// How far it may walk from where it was put: a fixed patch, or the whole top edge of its window.
+    var roamRange: (CGFloat, CGFloat) {
+        guard let h = host else { return (-Pet.roam, Pet.roam) }
+        return (-h.rel, max(-h.rel, h.frame.width - h.rel - Pet.width))
+    }
+
+    func tick() {
+        var sc = SceneModel.scene(Shared.status, error: Shared.error)
+        sc.title = ""; sc.subtitle = ""
+        let step = Renderer.idleWalkUnits * Pet.scale
+        if sc.mood == .idle && !sc.night && !dragging {
+            // Each idle half walks one step; it turns around at the ends of its patch.
+            if !wasIdle { idleStart = CACurrentMediaTime(); lastHalf = 0 }
+            let half = Renderer.idleHalfDuration
+            let u = CACurrentMediaTime() - idleStart
+            let n = Int(u / half)
+            while lastHalf < n {
+                lastHalf += 1
+                let (lo, hi) = roamRange
+                if dir > 0 { if offset + step <= hi { offset += step } else { dir = -1 } }
+                else { if offset - step >= lo { offset -= step } else { dir = 1 } }
+            }
+            sc.t = (dir > 0 ? 0 : half) + (u - Double(n) * half)
+            wasIdle = true
+        } else {
+            wasIdle = false
+        }
+        view.scene = sc
+        view.needsDisplay = true
+        if !dragging {
+            place()
+        }
+    }
+}
+
+let app = NSApplication.shared
+let pet = Pet()
+app.delegate = pet
+app.setActivationPolicy(.accessory)
+app.run()
