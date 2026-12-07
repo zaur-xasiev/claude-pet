@@ -48,11 +48,16 @@ final class Pet: NSObject, NSApplicationDelegate {
     /// The window it was put on: it rides on that window's top edge and walks its whole width.
     var host: (id: Int, frame: CGRect, rel: CGFloat)?
     var hostVisible = true
+    /// Standing on the Dock / bottom of the screen: keeps its feet on it when the Dock changes size.
+    var onFloor = true
     var mainH: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        if let s = UserDefaults.standard.string(forKey: "home") { home = NSPointFromString(s) }
-        else if let f = NSScreen.main?.visibleFrame { home = NSPoint(x: f.midX - Pet.width / 2, y: f.minY + 4) }
+        if let s = UserDefaults.standard.string(forKey: "home") {
+            home = NSPointFromString(s)
+            onFloor = UserDefaults.standard.object(forKey: "onFloor") as? Bool ?? false
+            if onFloor { home.y = floorY(at: home) }
+        } else if let f = NSScreen.main?.visibleFrame { home = NSPoint(x: f.midX - Pet.width / 2, y: floorY(at: f.origin)) }
 
         window = NSWindow(contentRect: NSRect(origin: home, size: NSSize(width: Pet.width + Pet.helpersRoom, height: Pet.height)),
                           styleMask: .borderless, backing: .buffered, defer: false)
@@ -74,8 +79,13 @@ final class Pet: NSObject, NSApplicationDelegate {
             self.dragging = false
             self.home = self.window.frame.origin
             self.offset = 0
-            UserDefaults.standard.set(NSStringFromPoint(self.home), forKey: "home")
             self.attach()
+            // Let go near the Dock or the bottom of the screen: stand exactly on it.
+            let fy = self.floorY(at: self.home)
+            self.onFloor = self.host == nil && abs(self.home.y - fy) < 40
+            if self.onFloor { self.home.y = fy; self.place() }
+            UserDefaults.standard.set(NSStringFromPoint(self.home), forKey: "home")
+            UserDefaults.standard.set(self.onFloor, forKey: "onFloor")
         }
         view.onDoubleClick = { [weak self] in self?.openClaude() }
         window.orderFrontRegardless()
@@ -111,8 +121,18 @@ final class Pet: NSObject, NSApplicationDelegate {
 
     @objc func recenter() {
         guard let f = NSScreen.main?.visibleFrame else { return }
-        home = NSPoint(x: f.midX - Pet.width / 2, y: f.minY + 4); offset = 0
+        host = nil; window.level = .floating
+        home = NSPoint(x: f.midX - Pet.width / 2, y: floorY(at: f.origin)); offset = 0; onFloor = true
         UserDefaults.standard.set(NSStringFromPoint(home), forKey: "home")
+        UserDefaults.standard.set(true, forKey: "onFloor")
+    }
+
+    /// Window y at which its feet stand on the top of the Dock (or the bottom of the screen, if the Dock hides or sits aside).
+    func floorY(at p: NSPoint) -> CGFloat {
+        let probe = NSPoint(x: p.x + Pet.width / 2, y: p.y + Pet.height / 2)
+        let screen = NSScreen.screens.first { $0.frame.contains(probe) } ?? NSScreen.main
+        guard let f = screen?.visibleFrame else { return p.y }
+        return f.minY - 3 * Pet.scale
     }
 
     /// Normal windows of other apps, front to back, in top-left (CG) coordinates.
@@ -143,6 +163,10 @@ final class Pet: NSObject, NSApplicationDelegate {
 
     /// Keeps up with the host window: moves with it, hides while it is minimised or closed.
     func followHost() {
+        if host == nil, onFloor, !dragging {
+            let fy = floorY(at: home)
+            if abs(home.y - fy) > 0.5 { home.y = fy; place() }      // the Dock was resized, shown or hidden
+        }
         guard let h = host, !dragging else { return }
         if let w = windows().first(where: { $0.id == h.id }) {
             host?.frame = w.frame
