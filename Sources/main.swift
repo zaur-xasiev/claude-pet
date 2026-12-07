@@ -79,6 +79,7 @@ final class Pet: NSObject, NSApplicationDelegate {
             self.dragging = false
             self.home = self.window.frame.origin
             self.offset = 0
+            self.onFloor = false                                  // decided below, after looking for a window
             self.attach()
             // Let go near the Dock or the bottom of the screen: stand exactly on it.
             let fy = self.floorY(at: self.home)
