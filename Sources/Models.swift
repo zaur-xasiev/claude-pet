@@ -13,4 +13,6 @@ struct Session {
 
 struct Status {
     let sessions: [Session]
+    /// Claude Code is running on this Mac (a session process is alive).
+    var localOpen = false
 }

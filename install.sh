@@ -37,6 +37,11 @@ cat > "$PLIST" <<PL
 </dict></plist>
 PL
 launchctl bootout "gui/$(id -u)/ru.claudepet" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+# macOS may need a moment to let go of the old copy: retry for a few seconds
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break
+  sleep 1
+done
+launchctl print "gui/$(id -u)/ru.claudepet" >/dev/null 2>&1 || open "$APPS/ClaudePet.app"
 echo "Готово: человечек внизу экрана. Перетащи его мышкой куда хочешь."
 echo "Удалить: curl -fsSL https://raw.githubusercontent.com/$REPO/main/uninstall.sh | bash"

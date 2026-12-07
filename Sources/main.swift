@@ -34,6 +34,8 @@ final class Pet: NSObject, NSApplicationDelegate {
     static var scale: CGFloat { height / 110 }             // view units -> points
     static var width: CGFloat { ceil(8 + 228 * scale) + 8 }        // the stage it walks
     static var helpersRoom: CGFloat { ceil(370 * scale) }          // room on the right for busy helpers
+    static let standFor = 120.0                              // idle: stands and waits this long, then walks about
+    static let sleepAfter = 300.0                            // idle this long: cap on, sleeps
     static let roam: CGFloat = 260                         // how far it wanders from where it was put
 
     var window: NSWindow!
@@ -50,6 +52,15 @@ final class Pet: NSObject, NSApplicationDelegate {
     var hostVisible = true
     /// Standing on the Dock / bottom of the screen: keeps its feet on it when the Dock changes size.
     var onFloor = true
+
+    /// Claude closed: cap on, walks off the screen; opened: peeks in from the edge, runs back, cap off.
+    enum Life { case awake, capOn, walkOut, away, peek, walkIn, capOff }
+    var life = Life.away                                   // starts off screen and comes in
+    var lifeSince = CACurrentMediaTime()
+    var leftEdge = false                                   // which side it went off / comes in from
+    var appOpen = true
+    var asleep = false                                     // idle for 5 minutes: sleeping where it stands
+    static let walkSpeed: CGFloat = 150                    // points per second, walking off / back
     var mainH: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -89,8 +100,9 @@ final class Pet: NSObject, NSApplicationDelegate {
             UserDefaults.standard.set(self.onFloor, forKey: "onFloor")
         }
         view.onDoubleClick = { [weak self] in self?.openClaude() }
-        window.orderFrontRegardless()
         attach()
+        window.orderOut(nil)
+        appOpen = Pet.claudeAppRunning
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.followHost() }
         // Riding a window that is being dragged: read just that window's position every screen frame.
         let fast = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.trackHost() }
@@ -164,6 +176,7 @@ final class Pet: NSObject, NSApplicationDelegate {
 
     /// Keeps up with the host window: moves with it, hides while it is minimised or closed.
     func followHost() {
+        if life == .away || life == .peek { return }
         if host == nil, onFloor, !dragging {
             let fy = floorY(at: home)
             if abs(home.y - fy) > 0.5 { home.y = fy; place() }      // the Dock was resized, shown or hidden
@@ -200,20 +213,105 @@ final class Pet: NSObject, NSApplicationDelegate {
     }
 
     func place() {
+        if [.walkOut, .away, .peek, .walkIn].contains(life) { return }
+        let o = targetOrigin()
+        if abs(window.frame.minX - o.x) > 0.5 || abs(window.frame.minY - o.y) > 0.5 { window.setFrameOrigin(o) }
+    }
+
+    /// Where it belongs right now: its spot, or on top of its window.
+    func targetOrigin() -> NSPoint {
         var o = NSPoint(x: home.x + offset, y: home.y)
         if let h = host {
             let (lo, hi) = roamRange
             offset = min(max(offset, lo), hi)
             o = NSPoint(x: h.frame.minX + h.rel + offset, y: mainH - h.frame.minY - 3 * Pet.scale)
         }
-        if abs(window.frame.minX - o.x) > 0.5 || abs(window.frame.minY - o.y) > 0.5 { window.setFrameOrigin(o) }
+        return o
+    }
+
+    /// The screen its spot is on.
+    var homeScreen: NSRect {
+        let p = NSPoint(x: home.x + Pet.width / 2, y: home.y + Pet.height / 2)
+        return (NSScreen.screens.first { $0.frame.contains(p) } ?? NSScreen.main)?.frame ?? .zero
+    }
+
+    /// Window x where the mascot is just out of sight past the edge (or, peeking, shows its head).
+    func edgeX(peek: Bool) -> CGFloat {
+        let s = homeScreen
+        let bodyL = 8 + 22 * Pet.scale, bodyW = 110 * Pet.scale      // the mascot within the window
+        if leftEdge { return s.minX - bodyL - bodyW + (peek ? bodyW * 0.45 : -4) }
+        return s.maxX - bodyL + (peek ? -bodyW * 0.45 : 4)
+    }
+
+    /// Runs the comings and goings; returns the scene to show instead of the usual one, if any.
+    func lifeScene(_ now: Double, _ sc: Scene) -> Scene? {
+        let busy = (Shared.status?.sessions ?? []).contains { $0.state == "working" }
+        let open = appOpen || busy
+        let t = now - lifeSince
+        func go(_ l: Life) { life = l; lifeSince = now }
+        func scene(_ a: PetAct, _ dir: CGFloat = 1, _ t: Double) -> Scene {
+            var s = Scene(mood: .idle, t: t, title: "", subtitle: ""); s.pet = a; s.dir = dir; return s
+        }
+        func walk(to x: CGFloat) -> Bool {                               // true when there
+            let dx = x - window.frame.minX, step = Pet.walkSpeed / 30
+            let y = life == .walkIn ? targetOrigin().y : window.frame.minY
+            window.setFrameOrigin(NSPoint(x: abs(dx) <= step ? x : window.frame.minX + (dx > 0 ? step : -step), y: y))
+            return abs(dx) <= step
+        }
+        switch life {
+        case .awake:
+            if !open && !dragging {
+                let s = homeScreen
+                leftEdge = window.frame.midX - s.minX < s.maxX - window.frame.midX
+                go(asleep ? .walkOut : .capOn)
+                return lifeScene(now, sc)
+            }
+            return nil
+        case .capOn:
+            if open { go(.capOff); return scene(.capOff, 1, 0) }
+            if t >= Renderer.capOnDuration { go(.walkOut); return lifeScene(now, sc) }
+            return scene(.capOn, 1, t)
+        case .walkOut:
+            if open { go(.walkIn); return lifeScene(now, sc) }
+            let dir: CGFloat = leftEdge ? -1 : 1
+            if walk(to: edgeX(peek: false)) { go(.away); window.orderOut(nil); return nil }
+            return scene(.walk, dir, t)
+        case .away:
+            guard open else { return nil }
+            asleep = false
+            window.setFrameOrigin(NSPoint(x: edgeX(peek: false), y: targetOrigin().y))
+            window.orderFrontRegardless()
+            go(.peek); return lifeScene(now, sc)
+        case .peek:
+            let dir: CGFloat = leftEdge ? 1 : -1
+            if !open { go(.walkOut); return lifeScene(now, sc) }
+            if t < 0.6 { _ = walk(to: edgeX(peek: true)); return scene(.walk, dir, t) }
+            if t < 2.0 { return scene(.peek, dir, t - 0.6) }
+            go(.walkIn); return lifeScene(now, sc)
+        case .walkIn:
+            if !open { go(.walkOut); return lifeScene(now, sc) }
+            let target = targetOrigin()
+            if walk(to: target.x) { go(.capOff); if host != nil { window.level = .normal }; return scene(.capOff, 1, 0) }
+            return scene(.walk, target.x > window.frame.minX ? 1 : -1, t)
+        case .capOff:
+            if t >= Renderer.capOffDuration { go(.awake); wasIdle = false; return nil }   // idle clock starts afresh
+            return scene(.capOff, 1, t)
+        }
     }
 
     func refresh() {
         DispatchQueue.global(qos: .utility).async {
             let st = ClaudeData.load()
-            DispatchQueue.main.async { Shared.status = st; Shared.error = nil }
+            DispatchQueue.main.async {
+                Shared.status = st; Shared.error = nil
+                self.appOpen = Pet.claudeAppRunning || st.localOpen
+            }
         }
+    }
+
+    /// The Claude desktop app is open.
+    static var claudeAppRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").isEmpty
     }
 
     /// How far it may walk from where it was put: a fixed patch, or the whole top edge of its window.
@@ -225,12 +323,34 @@ final class Pet: NSObject, NSApplicationDelegate {
     func tick() {
         var sc = SceneModel.scene(Shared.status, error: Shared.error)
         sc.title = ""; sc.subtitle = ""
+        let now = CACurrentMediaTime()
+        if let s = lifeScene(now, sc) {
+            view.scene = s; view.needsDisplay = true
+            return
+        }
+        if life == .away { return }
         let step = Renderer.idleWalkUnits * Pet.scale
-        if sc.mood == .idle && !sc.night && !dragging {
+        let idleFor = now - idleStart
+        if sc.mood != .idle && asleep {
+            // Work came in while it slept: off with the cap first.
+            asleep = false; life = .capOff; lifeSince = now
+            var c = Scene(mood: .idle, t: 0, title: "", subtitle: ""); c.pet = .capOff
+            view.scene = c; view.needsDisplay = true
+            return
+        }
+        if sc.mood == .idle && !sc.night && !dragging && wasIdle && idleFor < Pet.standFor {
+            // Just finished: stands and waits for the next task.
+            sc.pet = .stand; sc.t = idleFor
+        } else if sc.mood == .idle && !sc.night && !dragging && wasIdle && idleFor >= Pet.sleepAfter {
+            // Nothing to do for a long time: cap on, lies down and sleeps right there.
+            asleep = true
+            let k = idleFor - Pet.sleepAfter
+            if k < Renderer.capOnDuration { sc.pet = .capOn; sc.t = k } else { sc.night = true; sc.t = k }
+        } else if sc.mood == .idle && !sc.night && !dragging {
             // Each idle half walks one step; it turns around at the ends of its patch.
-            if !wasIdle { idleStart = CACurrentMediaTime(); lastHalf = 0 }
+            if !wasIdle { idleStart = now; lastHalf = 0 }
             let half = Renderer.idleHalfDuration
-            let u = CACurrentMediaTime() - idleStart
+            let u = max(0, now - idleStart - (wasIdle ? Pet.standFor : 0))
             let n = Int(u / half)
             while lastHalf < n {
                 lastHalf += 1

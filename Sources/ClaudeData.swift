@@ -43,7 +43,7 @@ enum ClaudeData {
                                workStart: ms > 0 ? ms / 1000 : nil, edge: finishedAt[sid],
                                url: bridge.map { "https://claude.ai/code/\($0)" }))
         }
-        return Status(sessions: out)
+        return Status(sessions: out, localOpen: !out.isEmpty)
     }
 
     /// The transcript of a session: ~/.claude/projects/<any project>/<session id>.jsonl

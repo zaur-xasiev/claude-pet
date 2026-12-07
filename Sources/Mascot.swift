@@ -38,7 +38,12 @@ struct Scene {
     var heavy = false                        // context 80%+ full: the mascot sweats
     var night = false                        // late at night: idle becomes sleeping
     var celebration: Celebration = .normal   // done: what this turn achieved
+    var pet: PetAct = .none                  // desktop pet: its own little scenes (see PetAct)
+    var dir: CGFloat = 1                     // desktop pet walking direction
 }
+
+/// Desktop pet scenes: waits standing, puts the nightcap on, walks off / back, takes the cap off.
+enum PetAct { case none, stand, peek, capOn, walk, capOff }
 
 /// What Claude is doing, from the tool it is using.
 enum Activity: CaseIterable {
@@ -425,6 +430,7 @@ enum Renderer {
         let t = sc.t
         switch sc.mood {
         case .idle:
+            if sc.pet != .none { drawPetAct(c, sc); return }
             if sc.night {
                 drawMascot(c, sleepPose(t), bodyProp: { c in drawNightcap(c); if sc.heavy { drawSweat(c, t) } })
                 drawZzz(c, t)
@@ -1466,6 +1472,77 @@ extension Renderer {
                 }
             }
             c.restoreGState()
+        }
+    }
+}
+
+// MARK: - Desktop pet: waiting, nightcap on / off, walking away and back (ClaudePet addition)
+
+extension Renderer {
+    static let capOnDuration = 1.8, capOffDuration = 1.8
+
+    static func drawPetAct(_ c: CGContext, _ sc: Scene) {
+        let t = sc.t
+        switch sc.pet {
+        case .none: return
+        case .stand:
+            // Waiting: breathes, blinks, now and then looks left and right.
+            var p = Pose()
+            breathe(&p, t); blink(&p, t)
+            let l = fmod(t, 7)
+            if l > 4.4 && l < 6.6 { lean(&p, sin((l - 4.4) / 2.2 * 2 * .pi)) }
+            drawMascot(c, p)
+        case .peek:
+            // Peeking in from behind the edge of the screen, cap on, looking inwards.
+            var p = Pose()
+            breathe(&p, t); blink(&p, t)
+            p.eyeDX = 4 * sc.dir
+            lean(&p, Double(sc.dir) * 0.6 * sin(min(t, 0.5) / 0.5 * .pi / 2))
+            drawMascot(c, p, bodyProp: { c in drawNightcap(c) })
+        case .capOn:
+            // The cap drops onto its head, a big yawn, eyes get heavy.
+            var p = Pose()
+            breathe(&p, t)
+            let fall = power2Out(seg(t, 0, 0.55))
+            let bounce = t > 0.55 && t < 0.8 ? sin(seg(t, 0.55, 0.8) * .pi) * 4 : 0
+            let yawn = seg(t, 0.9, 1.2) - seg(t, 1.45, 1.7)
+            p.bodySY = 1 + 0.05 * CGFloat(yawn)
+            p.lArm.dy = CGFloat(-6 * yawn); p.rArm.dy = p.lArm.dy
+            p.blink = t > 0.9 ? CGFloat(0.15 + 0.35 * seg(t, 1.45, 1.8)) : 1
+            p.eyeDY = CGFloat(2 * seg(t, 0.9, 1.8))
+            drawMascot(c, p, bodyProp: { c in
+                c.saveGState(); c.translateBy(x: 0, y: CGFloat(-26 * (1 - fall) - bounce)); drawNightcap(c); c.restoreGState()
+            })
+        case .walk:
+            // Sleepy crouched scuttle with the cap on.
+            var p = Pose()
+            p.legHipPivot = true
+            let phase = t / 0.26 * 2 * .pi
+            let low: CGFloat = 7
+            p.bodyDY = low + 1.5 * CGFloat(abs(sin(phase)))
+            for i in 0..<4 { p.legLift[i] = low + (sin(phase + (i % 2 == 0 ? 0 : .pi)) > 0.15 ? 7 : 0) }
+            p.eyeDX = 4 * sc.dir
+            p.blink = 0.55
+            p.lArm.dy = -2; p.rArm.dy = -2
+            drawMascot(c, p, bodyProp: { c in drawNightcap(c) })
+        case .capOff:
+            // Wakes up: stretches up, the cap flies off, eyes open.
+            var p = Pose()
+            let up = seg(t, 0, 0.35) - seg(t, 0.8, 1.1)
+            p.gy = CGFloat(-6 * up)
+            p.bodySY = 1 + 0.06 * CGFloat(up)
+            p.lArm.dy = CGFloat(-8 * up); p.rArm.dy = p.lArm.dy
+            p.blink = t < 0.5 ? CGFloat(0.2 + 1.6 * t) : 1
+            if t > 1.1 { breathe(&p, t - 1.1); blink(&p, t) }
+            let fly = seg(t, 0.3, 1.3)
+            drawMascot(c, p, bodyProp: { c in
+                guard fly < 1 else { return }
+                c.saveGState()
+                c.translateBy(x: CGFloat(110 * fly), y: CGFloat(-18 * sin(fly * .pi) + 60 * fly * fly))
+                c.setAlpha(CGFloat(1 - fly))
+                drawNightcap(c)
+                c.restoreGState()
+            })
         }
     }
 }
